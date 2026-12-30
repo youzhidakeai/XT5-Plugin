@@ -1,0 +1,24 @@
+# Never commit proprietary Fujifilm firmware updates or firmware-derived boot images!
+*.DAT
+*.dat
+FPUPDATE*
+FWUP*
+ffboot.bin
+marble_init.bin
+*.snap
+
+# Keep local ready-to-flash dist bundles & local simulator launcher untracked
+/dist/
+/build/
+/launch_xt5_simulator.sh
+
+# OS, IDE & build temporaries
+.DS_Store
+._*
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+*.o
+*.macho
+node_modules/

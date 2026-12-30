@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d11" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>XT5 Pose Monitor Pro · 1289套 GitHub 原版 ZVP 姿势线稿 X-T5 生产力监视器</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body>
+  <div id="app" class="monitor-app">
+    <!-- ==================== 1. DEDICATED TOP BAR (ZERO OVERLAP) ==================== -->
+    <header id="topBar" class="top-bar">
+      <div class="top-left">
+        <button id="btnOpenCatalog" class="tb-btn tb-primary" type="button">
+          <span class="dot-live"></span><span id="topTotalBtnText">1289套原版总库 (18包)</span>
+        </button>
+        <button id="btnIphoneCoaxial" class="tb-btn tb-iphone" type="button" title="调用 iPhone 16 Pro 后置主摄同轴匹配 X-T5 焦段">
+          iPhone热靴同轴
+        </button>
+        <button id="btnVideoSource" class="tb-btn" type="button">
+          <span id="sourceStatusDot" class="status-dot"></span>
+          <span id="sourceLabel">信号源 / 采集卡</span>
+        </button>
+      </div>
+
+      <div class="top-center">
+        <div id="focalZoomBar" class="focal-zoom-bar" title="热靴 iPhone 16 Pro 超广/主摄/5x潜望长焦同步你四支镜头的等效视角">
+          <span class="fz-label">四镜视角:</span>
+          <button class="fz-btn" data-mm="13" type="button" title="唯卓仕 13mm F1.4 (等效20mm)">13mm</button>
+          <button class="fz-btn" data-mm="18" type="button" title="适马 17-40 / 18-50 广角端 (等效26-27mm)">17-18</button>
+          <button class="fz-btn" data-mm="23" type="button" title="适马 17-40 / 18-50 人文端 (等效35mm)">23-28</button>
+          <button class="fz-btn active" data-mm="35" type="button" title="适马 17-40 F1.8 中长端 (等效50-60mm)">33-40</button>
+          <button class="fz-btn" data-mm="50" type="button" title="适马 18-50 F2.8 长焦端 (等效75mm)">50mm</button>
+          <button class="fz-btn" data-mm="75" type="button" title="唯卓仕 75mm F1.2 PRO (等效113mm · 对应16Pro 5x长焦)">75mm</button>
+          <label class="fz-auto"><input id="chkAutoZoom" type="checkbox" checked />随姿切</label>
+        </div>
+      </div>
+
+      <div class="top-right">
+        <button id="btnOpenLut" class="tb-btn" type="button">
+          <span id="osdLutColor" class="lut-dot"></span>
+          <span id="osdLutName">CLASSIC Neg.</span>
+        </button>
+        <button id="btnOpenStudio" class="tb-btn" type="button">+ 客片转.zppose</button>
+        <button id="btnExportSeeMoPng" class="tb-btn" type="button" title="导出当前原版线稿为 1920x1080 透明 PNG 遮罩">导出透明PNG</button>
+        <button id="btnCleanFullscreen" class="tb-btn" type="button">纯净全屏</button>
+      </div>
+    </header>
+
+    <!-- ==================== 2. ZERO-OVERLAP SPLIT WORKSPACE ==================== -->
+    <div id="workspace" class="workspace">
+      <!-- LEFT / TOP ZONE: SACRED X-T5 3:2 / 2:3 VIEWFINDER -->
+      <main class="vf-column" aria-label="富士 X-T5 3:2 / 2:3 纯净取景器">
+        <div class="vf-stage-wrap">
+          <div id="viewfinderFrame" class="vf-frame">
+            <div id="feedZoomWrap" class="feed-zoom-wrap">
+              <video id="cameraVideo" class="vf-video hidden" autoplay playsinline muted></video>
+              <canvas id="demoSceneCanvas" class="vf-demo-canvas" width="1350" height="900"></canvas>
+              <img id="rehearsalBgImg" class="vf-bg-img hidden" alt="" />
+            </div>
+
+            <div id="gridOverlay" class="vf-grid grid-9"></div>
+
+            <!-- Authentic ZPPOS01 Dual-Layer 2-bit RLE Canvas Layer -->
+            <div id="poseOverlayWrap" class="vf-pose-layer">
+              <canvas id="zvpLiveCanvas" class="vf-zvp-canvas" width="1200" height="800"></canvas>
+            </div>
+
+            <!-- Minimal Corner Badge ONLY in Clean Fullscreen Mode -->
+            <div id="fsCornerBadge" class="fs-corner-badge hidden">
+              <span id="fsBadgeText">#0001 清甜少女</span>
+              <button id="btnExitCleanFs" class="fs-exit-btn" type="button">退出纯净</button>
+            </div>
+
+            <div id="blindToast" class="blind-toast hidden">
+              <span id="toastCode" class="toast-code">#0001</span>
+              <span id="toastTitle">清甜少女 · XF 35mm</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dedicated External Control Strip BELOW Viewfinder (Never overlaps frame or instructions!) -->
+        <div id="vfToolbar" class="vf-toolbar">
+          <div class="vft-nav">
+            <button id="btnPrevPose" class="vft-btn nav-arrow" type="button">&lt; 上姿</button>
+            <span id="livePoseCounter" class="pose-counter">#0001 / 1289</span>
+            <button id="btnNextPose" class="vft-btn nav-arrow" type="button">下姿 &gt;</button>
+          </div>
+
+          <!-- X-T5 3:2 Framing Adaptation Controls (Left/Center/Right Thirds + 3:2 vs 2:3 + Scale) -->
+          <div class="vft-toggles">
+            <button id="btnRotateFrame" class="vft-btn active" type="button" title="切换 X-T5 横拍 3:2 与竖拍 2:3 画幅">横拍 3:2</button>
+            <div id="anchorGroup" class="anchor-group" title="X-T5 横拍 3:2 画幅下的人像三分构图落位">
+              <button class="anc-btn" data-anchor="left" type="button">左三分</button>
+              <button class="anc-btn active" data-anchor="center" type="button">居中</button>
+              <button class="anc-btn" data-anchor="right" type="button">右三分</button>
+            </div>
+            <button id="btnToggleOverlay" class="vft-btn active" type="button">线稿·开</button>
+            <button id="btnMirrorLive" class="vft-btn" type="button" title="水平镜像翻转 (M)">镜像</button>
+            <button id="btnColorLive" class="vft-btn" type="button" title="ZVE10-Plugin 原版配色 (C)">色·琥珀黄</button>
+            <button id="btnOutlineLive" class="vft-btn active" type="button" title="1px 柔和暗描边防亮背景看不清">暗描边</button>
+            <button id="btnGridCycle" class="vft-btn" type="button">网格9</button>
+            <label class="opacity-slider-wrap" title="调整人物在 3:2 取景框内的远近大小">
+              <span>大小</span>
+              <input id="rngPoseScale" type="range" min="75" max="130" value="100" />
+            </label>
+            <label class="opacity-slider-wrap" title="线稿不透明度">
+              <span>浓度</span>
+              <input id="rngLiveOpacity" type="range" min="15" max="100" value="85" />
+            </label>
+            <button id="btnS1S2" class="shutter-pill" type="button" title="按住 S1 合焦锁定 / 双击导出透明 PNG">S1合焦</button>
+          </div>
+        </div>
+      </main>
+
+      <!-- RIGHT / BOTTOM DOCKED PANEL: UNOBSTRUCTED COACHING + 18 OFFICIAL PACKS -->
+      <aside id="coachSidebar" class="coach-sidebar" aria-label="原版姿势包详情与速选栏">
+        <!-- 1. Unobstructed Pose Info & X-T5 Adaptation Card -->
+        <section class="coach-card">
+          <div class="coach-card-head">
+            <div>
+              <div class="coach-eyebrow" id="coachEyebrow">ZVP-Share 原版包 · CC0-1.0</div>
+              <h1 class="coach-title">
+                <span id="coachZhTitle">清甜少女 · 01</span>
+                <small id="coachEnTitle">tangshuipian-cute-girl</small>
+              </h1>
+            </div>
+            <button id="btnFavPose" class="fav-btn" type="button">☆ 收藏</button>
+          </div>
+
+          <div class="coach-badges">
+            <span class="c-badge lens" id="coachLensBadge">适马 17-40 F1.8 → 拧至 33mm</span>
+            <span class="c-badge" id="coachApBadge">f/1.8</span>
+            <span class="c-badge dist" id="coachDistBadge">站位 1.4m–2.0m</span>
+            <span class="c-badge" id="coachShotBadge">室内半身</span>
+            <span class="c-badge film" id="coachFilmBadge">CLASSIC Neg.</span>
+          </div>
+
+          <div class="coach-tip-panel">
+            <div class="coach-tip-label">X-T5 实拍适配与构图说明</div>
+            <p id="coachTipText" class="coach-tip-text">正在加载 GitHub 原版 ZPPOS01 姿势库...</p>
+          </div>
+        </section>
+
+        <!-- 2. Search & User's Exact 4-Lens Bayonet Filter -->
+        <div class="filter-bar">
+          <input id="inpQuickSearch" class="search-input" type="search" placeholder="搜 1289 套线稿：75mm / 13mm / 17-40 / 半身 / 全身 / 少女 / 御姐..." />
+          <div class="lens-filter-header">
+            <span>按当前机身挂的镜头筛姿：</span>
+            <label class="compat-toggle"><input id="chkIncludeCompat" type="checkbox" />含该镜兼可拍</label>
+          </div>
+          <div class="focal-pills lens-arsenal-pills" id="sidebarFocalPills">
+            <button class="f-pill active" data-lens="all" type="button">全部四镜</button>
+            <button class="f-pill" data-lens="viltrox_13" type="button" title="唯卓仕 AF 13mm F1.4 (等效20mm超广)">13 F1.4</button>
+            <button class="f-pill" data-lens="sigma_17_40" type="button" title="适马 Art 17-40mm F1.8 DC">17-40 F1.8</button>
+            <button class="f-pill" data-lens="sigma_18_50" type="button" title="适马 18-50mm F2.8 DC DN">18-50 F2.8</button>
+            <button class="f-pill" data-lens="viltrox_75" type="button" title="唯卓仕 AF 75mm F1.2 PRO (等效113mm)">75 F1.2</button>
+          </div>
+        </div>
+
+        <!-- 3. 18 Official GitHub .zppose Packs Selector -->
+        <div id="scenarioPills" class="scenario-pills" role="tablist"></div>
+
+        <!-- 4. Paginated Lazy-Rendered Thumbnail Grid -->
+        <div class="sidebar-grid-head">
+          <span id="sidebarListCount">当前包：15 套原版线稿</span>
+          <div class="pager-mini">
+            <button id="btnSbPrevPage" class="pg-mini-btn" type="button">&lt;</button>
+            <span id="sbPageLabel">1/1</span>
+            <button id="btnSbNextPage" class="pg-mini-btn" type="button">&gt;</button>
+            <button id="btnExpandCatalog" class="link-btn" type="button">大屏总库 &gt;</button>
+          </div>
+        </div>
+        <div id="sidebarPoseGrid" class="sidebar-pose-grid"></div>
+      </aside>
+    </div>
+
+    <!-- ==================== 3. FULL-SCREEN 1,289-POSE GITHUB CATALOG MODAL ==================== -->
+    <section id="catalogModal" class="modal-backdrop hidden" aria-label="1289套GitHub原版ZVP姿势总库">
+      <div class="catalog-panel">
+        <header class="catalog-header">
+          <div class="cat-head-left">
+            <h2>GitHub 原版 ZVP-Share 姿势线稿总库（富士 X-T5 3:2 / 2:3 适配版）</h2>
+            <span id="catalogCountBadge" class="count-pill">1289 套</span>
+          </div>
+          <div class="cat-head-right">
+            <input id="inpModalSearch" class="search-input modal-search" type="search" placeholder="搜包名、景别、编号 (如 2005 / 半身 / 御姐 / 春天)..." />
+            <div class="pager-mini">
+              <button id="btnCatPrevPage" class="tb-btn" type="button">&lt; 上页</button>
+              <span id="catPageLabel" style="font-size:12.5px;font-weight:700;padding:0 6px;">1 / 1</span>
+              <button id="btnCatNextPage" class="tb-btn" type="button">下页 &gt;</button>
+            </div>
+            <button id="btnCloseCatalog" class="tb-btn tb-primary" type="button">返回监视器 &gt;</button>
+          </div>
+        </header>
+
+        <div id="modalScenarioTabs" class="modal-scenario-tabs"></div>
+
+        <div id="catalogGrid" class="catalog-grid"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 4. FUJIFILM X-T5 FILM SIMULATION LUT DRAWER ==================== -->
+    <section id="lutModal" class="modal-backdrop hidden" aria-label="富士胶片模拟配方与实时LUT">
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3>X-T5 胶片模拟实时预览 &amp; 机内 C1–C7 直出配方</h3>
+          <button id="btnCloseLut" class="close-x" type="button">×</button>
+        </div>
+        <div id="lutList" class="lut-grid"></div>
+        <div id="lutRecipeCard" class="lut-recipe-box"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 5. VIDEO SOURCE / iPHONE 16 PRO MONITOR MODAL ==================== -->
+    <section id="sourceModal" class="modal-backdrop hidden" aria-label="连接 iPhone 16 Pro 或 HDMI 采集卡">
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3>旧 iPhone 16 Pro 变身 X-T5 热靴生产力监视器</h3>
+          <button id="btnCloseSource" class="close-x" type="button">×</button>
+        </div>
+        <div class="guide-boxes">
+          <div class="guide-box highlight">
+            <strong>用法 1（零连线最轻便）：iPhone 16 Pro 热靴同轴双摄联动</strong>
+            <p>冷靴夹将旧 iPhone 16 Pro 架在 X-T5 热靴上，点击顶部 <b>iPhone热靴同轴</b>，自动调用后置镜头裁成 <code>3:2 / 2:3</code> 画幅并联动 X-T5 的 <b>23mm / 35mm / 56mm 等效视角</b>，叠加全套 1,289 张 GitHub 原版双层线稿。</p>
+          </div>
+          <div class="guide-box">
+            <strong>用法 2（HDMI 零延迟真信号）：致迅 Accsoon SeeMo + 原版线稿透明 PNG 包</strong>
+            <p>使用 <b>Accsoon SeeMo</b> 将 X-T5 的 <code>Micro-HDMI</code> 接入 iPhone 16 Pro，将 <code>dist/MONITOR_PNG_OVERLAYS/</code> 中由 GitHub 原版 `.zppose` 生成的 <code>1920×1080</code> 透明 PNG 遮罩导入 <code>Accsoon SEE</code> App 即可（Mac / iPad / 安卓接普通 UVC 采集卡或 X-T5 USB Webcam 可在下方直接选设备）。</p>
+          </div>
+        </div>
+        <div class="device-row">
+          <select id="videoDeviceSelect"></select>
+          <button id="btnRefreshDevices" class="tb-btn" type="button">刷新设备</button>
+        </div>
+        <div class="dialog-actions">
+          <button id="btnStartSelectedCam" class="tb-btn tb-primary" type="button">开启所选摄像头 / 采集卡</button>
+          <button id="btnUseDemoScene" class="tb-btn" type="button">使用模拟暗房散景背景</button>
+          <label class="tb-btn file-label">
+            导入现场环境照试构图
+            <input id="inputRehearsalBg" type="file" accept="image/*" hidden />
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 6. CUSTOM PHOTO -> OFFICIAL ZPPOS01 (.ZPPOSE) STUDIO ==================== -->
+    <section id="studioModal" class="modal-backdrop hidden" aria-label="客片转官方 ZPPOS01 姿势包">
+      <div class="dialog-card studio-dialog">
+        <div class="dialog-head">
+          <h3>客片提取双层线稿 &amp; 官方标准 <code>ZPPOS01 (.zppose)</code> 导入导出</h3>
+          <button id="btnCloseStudio" class="close-x" type="button">×</button>
+        </div>
+        <div class="studio-layout">
+          <div class="studio-left">
+            <canvas id="studioCanvas" width="900" height="600" class="studio-canvas"></canvas>
+            <div class="dialog-actions">
+              <label class="tb-btn tb-primary file-label">
+                上传客片自动提取双层线稿
+                <input id="inputPosePhoto" type="file" accept="image/*" hidden />
+              </label>
+              <label class="tb-btn file-label">
+                导入任意社区 .zppose 包
+                <input id="inputImportPack" type="file" accept=".zppose" hidden />
+              </label>
+            </div>
+          </div>
+          <div class="studio-right">
+            <label class="field-row">
+              <span>主轮廓提取阈值：<b id="lblThreshold">40</b></span>
+              <input id="rngThreshold" type="range" min="14" max="105" value="40" />
+            </label>
+            <label class="field-row">
+              <span>降噪平滑度：<b id="lblBlur">2</b></span>
+              <input id="rngBlur" type="range" min="0" max="5" value="2" />
+            </label>
+            <label class="field-row">
+              <span>姿势名称：</span>
+              <input id="inpCustomZh" type="text" value="客片提取姿势" />
+            </label>
+            <label class="field-row">
+              <span>X-T5 拍摄备忘：</span>
+              <input id="inpCustomTip" type="text" value="按客片双层轮廓对齐人物头肩倾角与画面留白。" />
+            </label>
+            <div class="studio-btns">
+              <button id="btnSaveCustomPose" class="tb-btn tb-primary" type="button">加入当前库并立即叠加</button>
+              <button id="btnExportZppose" class="tb-btn" type="button">导出标准 CRC32 校验 .zppose 包</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

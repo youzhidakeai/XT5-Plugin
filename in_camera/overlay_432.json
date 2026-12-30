@@ -1,0 +1,25 @@
+{
+  "regions": [
+    {
+      "name": "xt5_pose_resident",
+      "address": 13172736,
+      "size": 847616,
+      "file": "xt5_pose_resident.bin",
+      "sha256": "eb33bc2e801698dacdb5854552726a535cb11c199f31b8b685fc8e8bfd3322e6"
+    }
+  ],
+  "edits": [
+    {
+      "address": 21467332,
+      "old": 2483034112,
+      "new": 2548063183,
+      "what": "Hook X-T5 432 osd_convert_submit BL to 0x00c90000 pose compositor"
+    },
+    {
+      "address": 21005056,
+      "old": 2550136328,
+      "new": 2548178757,
+      "what": "Hook X-T5 432 periodic key-scanner tick BL to 0x00c90014 for instant conflict-free refresh"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "XT5-Pose-Plugin · 富士 X-T5 姿势线稿监视器",
+  "short_name": "XT5 Pose",
+  "description": "富士 X-T5 实时取景 64 套人像姿势线稿叠加监视器 & KOMA POSE 口诀库",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0d0e11",
+  "theme_color": "#0d0e11"
+}

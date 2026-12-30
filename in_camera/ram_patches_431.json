@@ -1,0 +1,27 @@
+{
+  "words": [
+    {
+      "address": 21467324,
+      "old": 2483034112,
+      "new": 2548063185
+    },
+    {
+      "address": 21005056,
+      "old": 2550136328,
+      "new": 2548178757
+    }
+  ],
+  "payloads": [
+    {
+      "address": 13172736,
+      "file": "xt5_pose_resident.bin",
+      "sha256": "b1652192c041a3e6337c40f48b583331ecfaa31cb95d5277756ca688a80faf03",
+      "replaces": "77c5e76221578d9f77944fcde629eca496bc7a0b725206689953e2a3242cda97"
+    },
+    {
+      "address": 98566144,
+      "file": "xt5_pose_blob.bin",
+      "sha256": "a66514add144d5214bc47824104840f00fca96ad532e31c409f4476f056b1de5"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "xt5-pose-plugin",
+  "version": "1.0.0",
+  "description": "FUJIFILM X-T5 Live-View Portrait Pose Wireframe Overlay Monitor & DCF Slot-2 SD Card Pose Pack Generator",
+  "type": "module",
+  "scripts": {
+    "build:sdcard": "python3 tools/build_xt5_sdcard.py",
+    "serve": "python3 -m http.server 8765"
+  },
+  "license": "MIT"
+}
