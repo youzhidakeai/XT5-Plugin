@@ -19,6 +19,12 @@
 #define XT5_UI_MODE_ADDR        0x025f4f18UL  // uint32_t: 3 == REC live view
 #define XT5_PENDING_MODE_ADDR   0x025f4f24UL  // uint32_t: 0 == settled
 #define XT5_MENU_ACTIVE_ADDR    0x023ac1d0UL  // uint32_t: 0 == no menu open
+#define XT5_OSD_FLIP180_ADDR    0x0205ec93UL  // uint8_t:  1 == display hardware 180° H+V OSD scanout flip active (both v4.31 & v4.32)
+#define XT5_GRAVITY_ORIENT_ADDR 0x025f9ab4UL  // uint32_t: 0x2000=0°, 0x2003=90° CW (Grip Down), 0x2001=90° CCW (Grip Up), 0x2002=180°
+#define XT5_GRAV_HORIZ_0        0x00002000u
+#define XT5_GRAV_VERT_CCW       0x00002001u   // Shutter/Grip at TOP (+X = Sky/Head)
+#define XT5_GRAV_HORIZ_180      0x00002002u
+#define XT5_GRAV_VERT_CW        0x00002003u   // Shutter/Grip at BOTTOM (-X = Sky/Head)
 #define XT5_KEY_SCANNER_BASE    0x01c09ca8UL  // 114 rows * 40 bytes; +0x21 == pressed (0/1)
 #define XT5_KEY_SCANNER_STRIDE  40UL
 #define XT5_KEY_STATE_OFFSET    0x21UL
@@ -65,9 +71,11 @@ typedef struct {
     uint8_t  exact_lens_id;    // 0..3 = User's 4 owned lenses (Chinese sprite), 0xFF = Dynamic X-mount lens label
     uint8_t  auto_lens;        // 1 = auto-follow physical X-mount lens, 0 = manual preview
     uint8_t  mirror;           // 0 = normal, 1 = horizontal mirror flip
-    uint8_t  rot_mode;         // 0 = 0° Horizontal, 1 = 90° Vertical (Shutter Top), 2 = 270° Vertical (Shutter Bottom)
+    uint8_t  auto_rot;         // 1 = live gravity sensor auto-rotation, 0 = manual rotation lock
+    uint8_t  rot_mode;         // 0 = 0° Horizontal, 1 = 90° CCW (Grip Top), 2 = 90° CW (Grip Bottom)
+    uint8_t  size_idx;         // 0 = Full 9-Grid Standard (100%), 1 = Close-Up XL (114%), 2 = Compact (86%)
     uint8_t  color_idx;        // 0 = Amber Gold, 1 = Warm White, 2 = Emerald, 3 = Cyan
-    uint8_t  anchor_idx;       // 0 = Center, 1 = Left Third, 2 = Right Third
+    uint8_t  anchor_idx;       // 0 = Center (480 / 320), 1 = Left 9-Grid Third, 2 = Right 9-Grid Third
     uint8_t  gallery_open;     // 0 = Live View Wireframe, 1 = 2x3 Pose Gallery Drawer
     uint8_t  ping_pong;
     uint8_t  has_seen_osd;
@@ -78,6 +86,7 @@ typedef struct {
     uint16_t prev_bank_pose;
     uint32_t last_lens_sig;
     uint16_t lens_flash_ticks;
+    uint16_t coach_ticks;      // Auto-fades bottom coaching bar after ~2.8s for 100% unobstructed 9-grid view!
     uint16_t trash_hold_ticks;
     uint16_t trash_gap_ticks;  // Counts ticks since last short tap on Delete for zero-conflict double-tap 90°/270° rotation!
     uint16_t rot_chain_ticks;  // 0.5s continuation window so a 3rd quick tap goes straight 90° -> 270° -> 0°!
@@ -119,6 +128,25 @@ static inline void fast_copy_u32_buf(uint32_t *dst, const uint32_t *src, uint32_
     }
     if (count_px & 1u) {
         *((uint32_t *)d64) = *((const uint32_t *)s64);
+    }
+}
+
+static inline void copy_reverse_u32_buf(uint32_t *dst, const uint32_t *src, uint32_t count_px) {
+    for (uint32_t i = 0u; i < count_px; i++) {
+        dst[i] = src[count_px - 1u - i];
+    }
+}
+
+static inline void reverse_u32_buf_inplace(uint32_t *buf, uint32_t count_px) {
+    if (count_px < 2u) return;
+    uint32_t i = 0u;
+    uint32_t j = count_px - 1u;
+    while (i < j) {
+        uint32_t t = buf[i];
+        buf[i] = buf[j];
+        buf[j] = t;
+        i++;
+        j--;
     }
 }
 
@@ -399,20 +427,66 @@ static void init_state_if_needed(void) {
         g_state.exact_lens_id = 2u;
         g_state.auto_lens     = 1u;
         g_state.mirror        = 0u;
+        g_state.auto_rot      = 1u; // Gravity auto-rotation ON by default!
         g_state.rot_mode      = 0u;
+        g_state.size_idx      = 0u; // Full 9-grid calibrated scale
         g_state.color_idx     = 0u; // Fujifilm Amber Gold
-        g_state.anchor_idx    = 0u; // Center
+        g_state.anchor_idx    = 0u; // Exact 9-Grid Center
         g_state.gallery_open  = 0u;
         g_state.ping_pong     = 0u;
         g_state.has_seen_osd  = 0u;
         g_state.nudge_ticks   = 0u;
         g_state.s1_active     = 0u;
+        g_state.coach_ticks   = 150u;
         g_state.dyn_label[0]  = '\0';
         for (int i = 0; i < XT5_NUM_BANKS; i++) {
             g_state.pose_idx[i] = 0u;
         }
         g_state.last_lens_sig = 0u;
     }
+}
+
+static uint8_t map_gravity_to_rot_mode(uint32_t raw_orient, uint8_t fallback) {
+    if (raw_orient == XT5_GRAV_VERT_CW) {
+        return 2u; // 90° Clockwise (Grip/Shutter at BOTTOM, Sky/Head at -X left)
+    }
+    if (raw_orient == XT5_GRAV_VERT_CCW) {
+        return 1u; // 90° Counter-Clockwise (Grip/Shutter at TOP, Sky/Head at +X right)
+    }
+    if (raw_orient == XT5_GRAV_HORIZ_0 || raw_orient == XT5_GRAV_HORIZ_180) {
+        return 0u; // Horizontal 0°
+    }
+    return fallback;
+}
+
+static uint8_t poll_gravity_orientation(void) {
+    if (!g_state.auto_rot) {
+        return 0u;
+    }
+    uint32_t raw = *(volatile const uint32_t *)XT5_GRAVITY_ORIENT_ADDR;
+    uint8_t target = map_gravity_to_rot_mode(raw, g_state.rot_mode);
+    if (target != g_state.rot_mode) {
+        g_state.rot_mode = target;
+        return 1u;
+    }
+    return 0u;
+}
+
+static void cycle_manual_or_auto_rotation(void) {
+    // Cycle: Gravity Auto -> Lock CW (Grip Down) -> Lock CCW (Grip Up) -> Lock Horizontal -> Gravity Auto
+    if (g_state.auto_rot) {
+        g_state.auto_rot = 0u;
+        g_state.rot_mode = 2u; // Most natural clockwise vertical hold first!
+    } else if (g_state.rot_mode == 2u) {
+        g_state.rot_mode = 1u; // Counter-clockwise vertical hold
+    } else if (g_state.rot_mode == 1u) {
+        g_state.rot_mode = 0u; // Locked horizontal (great for overhead flat-lay shots)
+    } else {
+        g_state.auto_rot = 1u; // Back to automatic gravity rotation!
+        uint32_t raw = *(volatile const uint32_t *)XT5_GRAVITY_ORIENT_ADDR;
+        g_state.rot_mode = map_gravity_to_rot_mode(raw, 0u);
+    }
+    g_state.coach_ticks = 140u;
 }
 
 static uint8_t poll_mounted_lens(void) {
@@ -481,6 +555,7 @@ static uint8_t poll_mounted_lens(void) {
     g_state.active_bank   = new_bank;
     g_state.auto_lens     = 1u;
     g_state.lens_flash_ticks = 24u;
+    g_state.coach_ticks   = 150u;
     return 1u;
 }
 
@@ -535,14 +610,14 @@ static uint8_t poll_controls_and_s1(void) {
     }
     if (!trash && g_state.rot_chain_ticks > 0u) {
         g_state.rot_chain_ticks++;
-        if (g_state.rot_chain_ticks > 25u) g_state.rot_chain_ticks = 0u;
+        if (g_state.rot_chain_ticks > 30u) g_state.rot_chain_ticks = 0u;
     }
 
     // 1. Zero-conflict Delete/Trash button (100% idle in stock X-T5 REC mode — zero native popups!)
     if (trash && !g_state.prev_trash) {
         uint8_t in_rot_chain  = (g_state.enabled && !g_state.gallery_open && g_state.rot_chain_ticks > 0u) ? 1u : 0u;
         uint8_t is_double_tap = (g_state.enabled && !g_state.gallery_open &&
-                                 g_state.trash_gap_ticks > 0u && g_state.trash_gap_ticks <= 20u) ? 1u : 0u;
+                                 g_state.trash_gap_ticks > 0u && g_state.trash_gap_ticks <= 22u) ? 1u : 0u;
         g_state.trash_hold_ticks = 1u;
         g_state.trash_long_fired = 0u;
         g_state.trash_vlong_fired = 0u;
@@ -550,48 +625,52 @@ static uint8_t poll_controls_and_s1(void) {
             // AEL + Delete -> Jump directly to the NEXT official theme pack (or +48 inside meizi3)!
             step_next_pack();
             g_state.enabled = 1u;
+            g_state.coach_ticks = 150u;
             g_state.trash_long_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             g_state.rot_chain_ticks = 0u;
         } else if (!g_state.enabled) {
             g_state.enabled = 1u;
+            g_state.coach_ticks = 150u;
             g_state.trash_long_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             g_state.rot_chain_ticks = 0u;
         } else if (in_rot_chain) {
-            // Continuation tap right after double-tap -> cycle 90° -> 270° -> 0° directly!
-            g_state.rot_mode = (uint8_t)((g_state.rot_mode + 1u) % 3u);
+            // Continuation tap right after double-tap -> cycle Lock CW -> Lock CCW -> Lock Horiz -> Gravity Auto!
+            cycle_manual_or_auto_rotation();
             g_state.trash_long_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             g_state.rot_chain_ticks = 1u;
         } else if (is_double_tap) {
-            // Double-tap Delete within ~0.4s -> rollback first tap's +1 and cycle 0° -> 90° (竖90)!
+            // Double-tap Delete within ~0.44s -> rollback first tap's +1 and cycle rotation mode!
             g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
-            g_state.rot_mode = (uint8_t)((g_state.rot_mode + 1u) % 3u);
+            cycle_manual_or_auto_rotation();
             g_state.trash_long_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             g_state.rot_chain_ticks = 1u;
         } else {
             g_state.prev_bank_pose = g_state.pose_idx[g_state.active_bank];
             step_pose(+1);
+            g_state.coach_ticks = 140u;
             g_state.trash_gap_ticks = 1u;
         }
         dirty = 1u;
     } else if (trash && g_state.prev_trash) {
         if (g_state.trash_hold_ticks < 1000u) g_state.trash_hold_ticks++;
         if (ael && !g_state.prev_ael) {
-            // Hold Delete + tap AEL -> Zero-conflict Vertical Rotation cycle (0° -> 90° -> 270°)!
+            // Hold Delete + tap AEL -> Zero-conflict Rotation Lock / Gravity Auto cycle!
             if (!g_state.trash_long_fired) {
                 g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
                 g_state.trash_long_fired = 1u;
             }
             g_state.trash_gap_ticks = 0u;
-            g_state.rot_mode = (uint8_t)((g_state.rot_mode + 1u) % 3u);
+            cycle_manual_or_auto_rotation();
             dirty = 1u;
         } else if (g_state.trash_hold_ticks == 18u && !g_state.trash_long_fired) {
             // Hold Delete ~0.36s: rollback the +1 step and toggle 2x3 Pose Gallery Drawer!
             g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
             g_state.gallery_open ^= 1u;
+            if (!g_state.gallery_open) g_state.coach_ticks = 140u;
             g_state.trash_long_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             dirty = 1u;
@@ -613,11 +692,13 @@ static uint8_t poll_controls_and_s1(void) {
             g_state.active_bank = (uint8_t)((g_state.active_bank + 1u) % XT5_NUM_BANKS);
             g_state.auto_lens = 0u;
             g_state.lens_flash_ticks = 20u;
+            g_state.coach_ticks = 150u;
             g_state.fn1_long_fired = 1u;
             dirty = 1u;
         } else if (g_state.enabled) {
             g_state.prev_bank_pose = g_state.pose_idx[g_state.active_bank];
             step_pose(+1);
+            g_state.coach_ticks = 140u;
             dirty = 1u;
         }
     } else if (fn1 && g_state.prev_fn1) {
@@ -625,30 +706,36 @@ static uint8_t poll_controls_and_s1(void) {
         if (g_state.fn1_hold_ticks == 16u && !g_state.fn1_long_fired && g_state.enabled) {
             g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
             g_state.mirror ^= 1u;
+            g_state.coach_ticks = 120u;
             g_state.fn1_long_fired = 1u;
             dirty = 1u;
         }
     }
 
-    // 3. Optional direction keys (Note: Fn2 left untouched so stock X-T5 DRIVE menu never conflicts!)
+    // 3. Direction keys (Note: Fn2 left untouched so stock X-T5 DRIVE menu never conflicts!)
     (void)fn2;
     if (right && !g_state.prev_right && g_state.enabled) {
         step_pose(+1);
+        g_state.coach_ticks = 140u;
         dirty = 1u;
     }
     if (left && !g_state.prev_left && g_state.enabled) {
         step_pose(-1);
+        g_state.coach_ticks = 140u;
         dirty = 1u;
     }
     if (up && !g_state.prev_up && g_state.enabled) {
         if (ael) {
-            g_state.rot_mode = (uint8_t)((g_state.rot_mode + 1u) % 3u);
-        } else {
+            // AEL + Up: cycle wireframe color & 9-grid rule-of-thirds horizontal anchor!
             g_state.color_idx = (uint8_t)((g_state.color_idx + 1u) & 3u);
             if (g_state.color_idx == 0u) {
                 g_state.anchor_idx = (uint8_t)((g_state.anchor_idx + 1u) % 3u);
             }
+        } else {
+            // Up key: 1-tap Pose Scale Preset cycle (Standard Full 9-Grid -> Close-Up XL 114% -> Compact 86%)!
+            g_state.size_idx = (uint8_t)((g_state.size_idx + 1u) % 3u);
         }
+        g_state.coach_ticks = 120u;
         dirty = 1u;
     }
     if (down && !g_state.prev_down) {
@@ -658,6 +745,7 @@ static uint8_t poll_controls_and_s1(void) {
         } else {
             g_state.enabled ^= 1u;
             if (!g_state.enabled) g_state.gallery_open = 0u;
+            else g_state.coach_ticks = 140u;
         }
         dirty = 1u;
     }
@@ -719,17 +807,23 @@ static void render_pose_stream(
                 row_y += (int)(cmd & 0x7Fu) + 1;
                 continue;
             }
-            int py = y_top + (row_y * scale_num) / scale_den;
+            int py0 = y_top + (row_y * scale_num) / scale_den;
+            int py1 = y_top + ((row_y + 1) * scale_num) / scale_den;
             row_y++;
+            if (py1 <= py0) py1 = py0 + 1;
 
-            if (py < clip_y0 || py >= clip_y1 || py < 1 || py >= h - 1) {
+            if (py1 <= clip_y0 || py0 >= clip_y1 || py1 <= 1 || py0 >= h - 1) {
                 cur += (size_t)cmd * 2u;
                 continue;
             }
-
-            uint32_t *row_ptr  = fb + py * w;
-            uint32_t *prev_ptr = fb + (py - 1) * w;
-            uint32_t *next_ptr = fb + (py + 1) * w;
+            int sy0 = py0 < clip_y0 ? clip_y0 : py0;
+            int sy1 = py1 > clip_y1 ? clip_y1 : py1;
+            if (sy0 < 1) sy0 = 1;
+            if (sy1 > h - 1) sy1 = h - 1;
+            if (sy0 >= sy1) {
+                cur += (size_t)cmd * 2u;
+                continue;
+            }
 
             for (uint8_t i = 0; i < cmd; i++) {
                 if (cur + 2 > end) break;
@@ -751,7 +845,7 @@ static void render_pose_stream(
                 }
                 if (x_end <= x_start) x_end = x_start + 1;
                 // Bold primary contour gets +1px horizontal weight in full-screen live view
-                if (layer == 0u && scale_num >= scale_den && (x_end - x_start) == 1) {
+                if (layer == 0u && (scale_num * 4 >= scale_den * 3) && (x_end - x_start) == 1) {
                     x_end++;
                 }
 
@@ -760,22 +854,29 @@ static void render_pose_stream(
                 int sx1 = x_end   > clip_x1 ? clip_x1 : x_end;
 
                 if (pass == 0) {
-                    // Anti-glare black halo around primary contours (and detail in full view)
-                    if (layer != 0u && py == prev_py) continue;
-                    if (sx0 - 1 >= clip_x0) blend_px(&row_ptr[sx0 - 1], 0, 0, 0, halo_alpha);
-                    if (sx1 < clip_x1)      blend_px(&row_ptr[sx1],     0, 0, 0, halo_alpha);
+                    if (layer != 0u && sy0 == prev_py) continue;
+                    for (int py = sy0; py < sy1; py++) {
+                        uint32_t *row_ptr = fb + py * w;
+                        if (sx0 - 1 >= clip_x0) blend_px(&row_ptr[sx0 - 1], 0, 0, 0, halo_alpha);
+                        if (sx1 < clip_x1)      blend_px(&row_ptr[sx1],     0, 0, 0, halo_alpha);
+                    }
+                    uint32_t *top_ptr = fb + (sy0 - 1) * w;
+                    uint32_t *bot_ptr = fb + sy1 * w;
                     for (int x = sx0; x < sx1; x++) {
-                        if (py - 1 >= clip_y0) blend_px(&prev_ptr[x], 0, 0, 0, halo_alpha);
-                        if (py + 1 <  clip_y1) blend_px(&next_ptr[x], 0, 0, 0, halo_alpha);
+                        if (sy0 - 1 >= clip_y0) blend_px(&top_ptr[x], 0, 0, 0, halo_alpha);
+                        if (sy1 < clip_y1)      blend_px(&bot_ptr[x], 0, 0, 0, halo_alpha);
                     }
                 } else {
                     uint8_t a = (layer == 0u) ? primary_alpha : detail_alpha;
-                    for (int x = sx0; x < sx1; x++) {
-                        blend_px(&row_ptr[x], cr, cg, cb, a);
+                    for (int py = sy0; py < sy1; py++) {
+                        uint32_t *row_ptr = fb + py * w;
+                        for (int x = sx0; x < sx1; x++) {
+                            blend_px(&row_ptr[x], cr, cg, cb, a);
+                        }
                     }
                 }
             }
-            prev_py = py;
+            prev_py = sy0;
         }
     }
 }
@@ -783,7 +884,7 @@ static void render_pose_stream(
 static void render_pose_stream_rotated(
     uint32_t *fb, int w, int h,
     const Xt5PoseEntry *entry,
-    int cx_rot, int cy_rot,
+    int x_head, int cy_rot,
     int rot_snum, int rot_sden,
     uint8_t rot_mode, uint8_t mirror,
     uint8_t cr, uint8_t cg, uint8_t cb,
@@ -809,19 +910,20 @@ static void render_pose_stream_rotated(
                 row_y += (int)(cmd & 0x7Fu) + 1;
                 continue;
             }
-            int dv = row_y - 226;
-            row_y++;
 
             int x_start, x_end;
             if (rot_mode == 1u) {
-                // 90° CCW (Shutter button at TOP): head (dv=-226) -> right (+X), feet (dv=+226) -> left (-X)
-                x_end   = cx_rot - (dv * rot_snum) / rot_sden;
-                x_start = cx_rot - ((dv + 1) * rot_snum) / rot_sden;
+                // 90° CCW (Grip/Shutter at TOP, +X = Sky/Head, -X = Floor/Feet):
+                // row_y=0 starts at x_head (near +X) and advances towards -X (0)
+                x_end   = x_head - (row_y * rot_snum) / rot_sden;
+                x_start = x_head - ((row_y + 1) * rot_snum) / rot_sden;
             } else {
-                // 270° CW (Shutter button at BOTTOM): head (dv=-226) -> left (-X), feet (dv=+226) -> right (+X)
-                x_start = cx_rot + (dv * rot_snum) / rot_sden;
-                x_end   = cx_rot + ((dv + 1) * rot_snum) / rot_sden;
+                // 90° CW (Grip/Shutter at BOTTOM, -X = Sky/Head, +X = Floor/Feet):
+                // row_y=0 starts at x_head (near -X) and advances towards +X (960)
+                x_start = x_head + (row_y * rot_snum) / rot_sden;
+                x_end   = x_head + ((row_y + 1) * rot_snum) / rot_sden;
             }
+            row_y++;
             if (x_end <= x_start) x_end = x_start + 1;
 
             if (x_end <= clip_x0 || x_start >= clip_x1 || x_end <= 1 || x_start >= w - 1) {
@@ -894,9 +996,9 @@ static void render_pose_stream_rotated(
 
 static void draw_eye_af_reticle(uint32_t *fb, int w, int h, int tx, int ty,
                                 uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    int rad = 9;
-    int arm = 4;
-    if (tx - rad < 60 || tx + rad >= 834 || ty - rad < 14 || ty + rad >= 474) return;
+    int rad = 10;
+    int arm = 5;
+    if (tx - rad < 12 || tx + rad >= w - 12 || ty - rad < 34 || ty + rad >= h - 12) return;
     // Four crisp L-brackets
     fill_rect(fb, w, h, tx - rad, ty - rad, arm, 1, r, g, b, a);
     fill_rect(fb, w, h, tx - rad, ty - rad, 1, arm, r, g, b, a);
@@ -972,21 +1074,30 @@ static void render_top_pill(uint32_t *fb, int w, int h, uint8_t cr, uint8_t cg, 
 
     int llabel_w = measure_active_lens_label(bank);
     const Xt5Sprite2B *mspr = g_state.auto_lens ? &g_spr_AUTO_TAG : &g_spr_MANUAL_TAG;
-    const Xt5Sprite2B *rspr = (g_state.rot_mode == 1u) ? &g_spr_ROT90_TAG
-                            : ((g_state.rot_mode == 2u) ? &g_spr_ROT270_TAG : NULL);
+    const Xt5Sprite2B *rspr = NULL;
+    if (g_state.auto_rot) {
+        if (g_state.rot_mode != 0u) rspr = &g_spr_GRAV_VERT_TAG;
+    } else {
+        rspr = (g_state.rot_mode == 2u) ? &g_spr_ROT_CW_TAG
+             : ((g_state.rot_mode == 1u) ? &g_spr_ROT_CCW_TAG : &g_spr_ROT_HORI_TAG);
+    }
+    const Xt5Sprite2B *szspr = (g_state.size_idx == 1u) ? &g_spr_SIZE_XL_TAG
+                             : ((g_state.size_idx == 2u) ? &g_spr_SIZE_SM_TAG : NULL);
 
     int px = 34;
     int py = 8;
     int ph = 24;
     int num_w = measure_ascii("001/674", 2);
-    int extra_w = (rspr ? ((int)rspr->w + 6) : 0) + (g_state.mirror ? ((int)g_spr_MIRROR_TAG.w + 6) : 0);
+    int extra_w = (rspr ? ((int)rspr->w + 6) : 0)
+                + (szspr ? ((int)szspr->w + 6) : 0)
+                + (g_state.mirror ? ((int)g_spr_MIRROR_TAG.w + 6) : 0);
     int pw = 16 + llabel_w + 5 + (int)mspr->w + 7 + num_w + 7 + extra_w;
-    if (px + pw > 346) pw = 346 - px;
+    if (px + pw > 380) pw = 380 - px;
 
     uint8_t flash = (g_state.lens_flash_ticks > 0u) ? 1u : 0u;
     if (g_state.lens_flash_ticks > 0u) g_state.lens_flash_ticks--;
 
-    fill_rect(fb, w, h, px, py, pw, ph, 10, 12, 16, 214);
+    fill_rect(fb, w, h, px, py, pw, ph, 10, 12, 16, 210);
     stroke_rect(fb, w, h, px, py, pw, ph, 1,
                 flash ? 255 : cr, flash ? 216 : cg, flash ? 74 : cb,
                 flash ? 245 : 150);
@@ -1016,7 +1127,13 @@ static void render_top_pill(uint32_t *fb, int w, int h, uint8_t cr, uint8_t cg, 
     cx += draw_ascii(fb, w, h, cx, py + 5, num_buf, 2, 255, 216, 74, 248) + 4;
 
     if (rspr && (cx + (int)rspr->w + 3 <= px + pw)) {
-        cx += draw_sprite(fb, w, h, cx, py + 3, rspr, 92, 226, 255, 248) + 4;
+        uint8_t rr = g_state.auto_rot ? 78  : 92;
+        uint8_t rg = g_state.auto_rot ? 242 : 226;
+        uint8_t rb = g_state.auto_rot ? 160 : 255;
+        cx += draw_sprite(fb, w, h, cx, py + 3, rspr, rr, rg, rb, 248) + 4;
+    }
+    if (szspr && (cx + (int)szspr->w + 3 <= px + pw)) {
+        cx += draw_sprite(fb, w, h, cx, py + 3, szspr, 255, 216, 74, 248) + 4;
     }
     if (g_state.mirror && (cx + (int)g_spr_MIRROR_TAG.w + 3 <= px + pw)) {
         draw_sprite(fb, w, h, cx, py + 3, &g_spr_MIRROR_TAG, 92, 226, 255, 245);
@@ -1025,26 +1142,28 @@ static void render_top_pill(uint32_t *fb, int w, int h, uint8_t cr, uint8_t cg, 
 
 static void render_bottom_coaching_bar(uint32_t *fb, int w, int h, const Xt5PoseEntry *entry,
                                        uint8_t cr, uint8_t cg, uint8_t cb) {
-    // Sits cleanly inside y = 492..518 (below y=480 live view, above y=545 AF-C & exposure digits!)
-    int bx = 84;
-    int by = 493;
-    int bw = 766;
+    // Translucent auto-fading toast pill cleanly above AF-C (y=552) & bottom exposure bar!
+    int bx = 112;
+    int by = 520;
+    int bw = 736;
     int bh = 24;
     if (by + bh >= h) return;
 
-    fill_rect(fb, w, h, bx, by, bw, bh, 10, 12, 16, 216);
-    stroke_rect(fb, w, h, bx, by, bw, bh, 1, 90, 98, 112, 115);
-    fill_rect(fb, w, h, bx, by, 3, bh, cr, cg, cb, 235);
+    uint8_t fade_a = (g_state.coach_ticks < 24u) ? (uint8_t)(g_state.coach_ticks * 8u) : 192u;
+    uint8_t txt_a  = (g_state.coach_ticks < 24u) ? (uint8_t)(g_state.coach_ticks * 10u) : 244u;
+    fill_rect(fb, w, h, bx, by, bw, bh, 10, 12, 16, fade_a);
+    stroke_rect(fb, w, h, bx, by, bw, bh, 1, 90, 98, 112, (uint8_t)(fade_a >> 1));
+    fill_rect(fb, w, h, bx, by, 3, bh, cr, cg, cb, fade_a);
 
     int cx = bx + 8;
     // Official nolan2628 Theme Pack Tag (清甜少女 / 古风温婉 / 室内半身 / 3D素体 / 美姿实拍A...)
     const Xt5Sprite2B *pspr = pack_sprite(entry->pack_code);
-    fill_rect(fb, w, h, cx, by + 3, (int)pspr->w + 4, 18, 255, 216, 74, 34);
-    cx += 2 + draw_sprite(fb, w, h, cx + 2, by + 3, pspr, 255, 224, 110, 248) + 6;
+    fill_rect(fb, w, h, cx, by + 3, (int)pspr->w + 4, 18, 255, 216, 74, (uint8_t)(fade_a >> 3));
+    cx += 2 + draw_sprite(fb, w, h, cx + 2, by + 3, pspr, 255, 224, 110, txt_a) + 6;
 
     // Shot category (半身特写 / 环境坐姿 / 日常挂机 / 超广全身)
     const Xt5Sprite2B *sspr = shot_sprite(entry->shot_code);
-    cx += draw_sprite(fb, w, h, cx, by + 3, sspr, cr, cg, cb, 245) + 7;
+    cx += draw_sprite(fb, w, h, cx, by + 3, sspr, cr, cg, cb, txt_a) + 7;
 
     // Focal length + recommended aperture (e.g. "75mm F1.2")
     char fbuf[16];
@@ -1054,16 +1173,16 @@ static void render_bottom_coaching_bar(uint32_t *fb, int w, int h, const Xt5Pose
         fbuf[flen++] = entry->ap[i];
     }
     fbuf[flen] = '\0';
-    cx += draw_ascii(fb, w, h, cx, by + 5, fbuf, 2, 255, 255, 255, 240) + 10;
+    cx += draw_ascii(fb, w, h, cx, by + 5, fbuf, 2, 255, 255, 255, txt_a) + 10;
 
     // Standing distance ("站位 1.8-2.8m")
-    cx += draw_sprite(fb, w, h, cx, by + 3, &g_spr_DIST_TAG, 180, 190, 205, 225) + 3;
-    cx += draw_ascii(fb, w, h, cx, by + 5, entry->dist, 2, 235, 240, 248, 235) + 10;
+    cx += draw_sprite(fb, w, h, cx, by + 3, &g_spr_DIST_TAG, 180, 190, 205, txt_a) + 3;
+    cx += draw_ascii(fb, w, h, cx, by + 5, entry->dist, 2, 235, 240, 248, txt_a) + 10;
 
     // Right-aligned physical button legend
     int leg_x = bx + bw - (int)g_spr_LEGEND.w - 8;
     if (leg_x > cx + 4) {
-        draw_sprite(fb, w, h, leg_x, by + 3, &g_spr_LEGEND, 185, 195, 210, 220);
+        draw_sprite(fb, w, h, leg_x, by + 3, &g_spr_LEGEND, 185, 195, 210, txt_a);
     }
 }
 
@@ -1075,11 +1194,11 @@ static void render_gallery_2x3(uint32_t *fb, int w, int h, uint8_t cr, uint8_t c
     uint16_t cur = g_state.pose_idx[bank];
     uint16_t page_base = (uint16_t)((cur / 6u) * 6u);
 
-    int gx = 62;
-    int gy = 38;
-    int gw = 770;
-    int gh = 438;
-    fill_rect(fb, w, h, gx, gy, gw, gh, 10, 12, 16, 234);
+    int gx = 70;
+    int gy = 40;
+    int gw = 820;
+    int gh = 494;
+    fill_rect(fb, w, h, gx, gy, gw, gh, 10, 12, 16, 236);
     stroke_rect(fb, w, h, gx, gy, gw, gh, 1, cr, cg, cb, 185);
 
     // Gallery Header
@@ -1095,8 +1214,8 @@ static void render_gallery_2x3(uint32_t *fb, int w, int h, uint8_t cr, uint8_t c
     // 3 columns x 2 rows pose cards
     int pad_x = 12;
     int pad_y = 8;
-    int card_w = (gw - pad_x * 4) / 3; // 240 px
-    int card_h = (gh - 36 - pad_y * 3) / 2; // 189 px
+    int card_w = (gw - pad_x * 4) / 3;
+    int card_h = (gh - 36 - pad_y * 3) / 2;
 
     for (uint16_t slot = 0; slot < 6u; slot++) {
         uint16_t p_rel = (uint16_t)(page_base + slot);
@@ -1128,15 +1247,15 @@ static void render_gallery_2x3(uint32_t *fb, int w, int h, uint8_t cr, uint8_t c
         fmt_focal(fbuf, pe->focal_mm);
         draw_ascii(fb, w, h, cx0 + card_w - 58, cy0 + 7, fbuf, 2, 170, 182, 198, 215);
 
-        // Render scaled vector wireframe inside card! (452 * 10 / 29 = ~155px tall)
+        // Render scaled vector wireframe inside card! (480 * 10 / 26 = ~184px tall)
         render_pose_stream(
             fb, w, h, pe,
             cx0 + (card_w / 2), cy0 + 26,
-            10, 29,
+            10, 26,
             g_state.mirror,
             selected ? cr : 225, selected ? cg : 232, selected ? cb : 242,
             selected ? 245 : 195,
-            cx0 + 4, cy0 + 24, cx0 + card_w - 4, cy0 + card_h - 3,
+            cx0 + 4, cy0 + 24, cx0 + card_w - 4, cy0 + card_h - 2,
             0
         );
     }
@@ -1167,8 +1286,17 @@ void xt5_pose_on_key_tick(void) {
     }
 
     uint8_t dirty = poll_mounted_lens();
+    if (poll_gravity_orientation()) {
+        dirty = 1u;
+    }
     if (poll_controls_and_s1()) {
         dirty = 1u;
+    }
+    if (g_state.coach_ticks > 0u && !g_state.gallery_open) {
+        g_state.coach_ticks--;
+        if (g_state.coach_ticks == 0u || g_state.coach_ticks == 16u || g_state.coach_ticks == 8u) {
+            dirty = 1u;
+        }
     }
 
     if (dirty && g_state.has_seen_osd && !key_pressed(ROW_AEL) && g_state.nudge_ticks == 0u) {
@@ -1216,17 +1344,27 @@ int xt5_pose_on_osd_submit(OsdReq *req) {
 
     g_state.has_seen_osd = 1u;
     poll_mounted_lens();
+    poll_gravity_orientation();
     uint8_t s1_held = g_state.s1_active;
 
     if (!g_state.enabled) {
         return stock_submit(req);
     }
 
-    // Copy Fujifilm's OSD plane into our non-destructive ping-pong DMA scratch buffer
+    // Copy Fujifilm's OSD plane into our non-destructive ping-pong DMA scratch buffer.
+    // Note: When AutoRotateShow activates 180° hardware OSD scanout flip (0x0205ec93 != 0, e.g. in 90° CCW 0x2001),
+    // we unflip into true physical screen coordinates before compositing and re-flip before DMA submit so
+    // our wireframe, Eye-AF reticle, top pill, coaching toast, and 2x3 gallery are ALWAYS 100% right-side up!
+    uint8_t hw_flip180 = (*(volatile const uint8_t *)XT5_OSD_FLIP180_ADDR != 0u) ? 1u : 0u;
     uintptr_t scratch_addr = (g_state.ping_pong & 1u) ? XT5_SCRATCH_BUF_1 : XT5_SCRATCH_BUF_0;
     g_state.ping_pong ^= 1u;
     uint32_t *fb = (uint32_t *)scratch_addr;
-    fast_copy_u32_buf(fb, (const uint32_t *)(uintptr_t)orig_src, w * h);
+    uint32_t total_px = w * h;
+    if (hw_flip180) {
+        copy_reverse_u32_buf(fb, (const uint32_t *)(uintptr_t)orig_src, total_px);
+    } else {
+        fast_copy_u32_buf(fb, (const uint32_t *)(uintptr_t)orig_src, total_px);
+    }
 
     uint8_t cr, cg, cb;
     get_theme_color(g_state.color_idx, &cr, &cg, &cb);
@@ -1243,24 +1381,50 @@ int xt5_pose_on_osd_submit(OsdReq *req) {
     if (g_state.gallery_open) {
         render_gallery_2x3(fb, (int)w, (int)h, cr, cg, cb);
     } else {
-        int clip_x0 = (58  * scale_n) / scale_d;
-        int clip_x1 = (836 * scale_n) / scale_d;
-        int clip_y0 = (14  * scale_n) / scale_d;
-        int clip_y1 = (476 * scale_n) / scale_d;
-        if (clip_y1 > (int)h - 8) clip_y1 = (int)h - 8;
+        // Full-bleed 960x640 3:2 live-view frame (9-grid lines at x=320,640 and y=213,427)
+        int clip_x0 = (4   * scale_n) / scale_d;
+        int clip_x1 = (956 * scale_n) / scale_d;
+        int clip_y0 = (34  * scale_n) / scale_d;
+        int clip_y1 = (int)h - 2;
+        if (clip_x0 < 2) clip_x0 = 2;
+        if (clip_x1 > (int)w - 2) clip_x1 = (int)w - 2;
 
         // Auto-dim wireframe to ~38% opacity while shutter S1 is half-pressed for focusing!
         uint8_t wire_alpha = s1_held ? 96u : 238u;
+        uint8_t b_anchor = (entry->flags & XT5_POSE_BOTTOM_ANCHOR) ? 1u : 0u;
 
         if (g_state.rot_mode == 0u) {
-            int base_cx = (g_state.anchor_idx == 1u) ? 336 : ((g_state.anchor_idx == 2u) ? 556 : 446);
-            int cx    = (base_cx * scale_n) / scale_d;
-            int y_top = (16 * scale_n) / scale_d;
+            // Horizontal 0° on 960x640 3:2 frame (9-grid vertical lines: 320, 640; horizontal lines: 213, 427)
+            int base_cx = (g_state.anchor_idx == 1u) ? 336 : ((g_state.anchor_idx == 2u) ? 624 : 480);
+            int cx = (base_cx * scale_n) / scale_d;
+
+            int h_num, y_top_960;
+            if (b_anchor) {
+                // Half-body / 3/4-body: anchor bottom edge right to y=638 (bottom of 3:2 photo!)
+                // Size 0 (Std): 564px tall (y=74..638, eyes right on 1st 9-grid line y=213!)
+                // Size 1 (XL ): 636px tall (y=2..638)
+                // Size 2 (SM ): 492px tall (y=146..638)
+                h_num = (g_state.size_idx == 1u) ? 53 : ((g_state.size_idx == 2u) ? 41 : 47);
+                int draw_h = (XT5_CANON_H * h_num) / 40;
+                y_top_960 = 638 - draw_h;
+            } else {
+                // Full-body (feet visible): span cleanly across all 3 horizontal 9-grid bands!
+                // Size 0 (Std): 540px tall (y=56..596, waist at y=326 center, feet standing at y=596!)
+                // Size 1 (XL ): 588px tall (y=36..624)
+                // Size 2 (SM ): 468px tall (y=92..560)
+                h_num = (g_state.size_idx == 1u) ? 49 : ((g_state.size_idx == 2u) ? 39 : 45);
+                int draw_h = (XT5_CANON_H * h_num) / 40;
+                y_top_960 = (g_state.size_idx == 1u) ? 36 : ((652 - draw_h) / 2);
+            }
+
+            int snum = h_num * scale_n;
+            int sden = 40 * scale_d;
+            int y_top = (y_top_960 * scale_n) / scale_d;
 
             render_pose_stream(
                 fb, (int)w, (int)h, entry,
                 cx, y_top,
-                scale_n, scale_d,
+                snum, sden,
                 g_state.mirror,
                 cr, cg, cb,
                 wire_alpha,
@@ -1269,22 +1433,52 @@ int xt5_pose_on_osd_submit(OsdReq *req) {
             );
 
             int af_dx = g_state.mirror ? -(int)entry->af_dx : (int)entry->af_dx;
-            int af_x  = cx + (af_dx * scale_n) / scale_d;
-            int af_y  = ((int)entry->af_y * scale_n) / scale_d;
+            int af_x  = cx + (af_dx * snum) / sden;
+            int af_y  = y_top + ((int)entry->af_ry * snum) / sden;
             if (!s1_held) {
-                draw_eye_af_reticle(fb, (int)w, (int)h, af_x, af_y, cr, cg, cb, 155u);
+                draw_eye_af_reticle(fb, (int)w, (int)h, af_x, af_y, cr, cg, cb, 165u);
             }
         } else {
-            // Vertical Portrait Mode (90° Shutter Top / 270° Shutter Bottom), scaled 4:3 along 778px axis
-            int base_cy = (g_state.anchor_idx == 1u) ? 185 : ((g_state.anchor_idx == 2u) ? 305 : 245);
-            int cx_rot  = (447 * scale_n) / scale_d;
-            int cy_rot  = (base_cy * scale_n) / scale_d;
-            int rot_snum = 4 * scale_n;
-            int rot_sden = 3 * scale_d;
+            // Vertical Portrait Mode on 640x960 2:3 frame (9-grid lines: y=213,427 and x=320,640)
+            // rot_mode == 2: 90° Clockwise (Grip/Shutter at BOTTOM +X=960, Sky/Head at TOP -X=0)
+            // rot_mode == 1: 90° Counter-Clockwise (Grip/Shutter at TOP +X=960, Floor at BOTTOM -X=0)
+            int base_cy = 320; // Exact 9-grid horizontal center of 640px vertical portrait!
+            if (g_state.anchor_idx == 1u) {
+                // Viewer's Left 1/3 9-grid line!
+                base_cy = (g_state.rot_mode == 2u) ? 427 : 213;
+            } else if (g_state.anchor_idx == 2u) {
+                // Viewer's Right 1/3 9-grid line!
+                base_cy = (g_state.rot_mode == 2u) ? 213 : 427;
+            }
+            int cy_rot = (base_cy * scale_n) / scale_d;
+
+            int v_num, x_head_960;
+            if (b_anchor) {
+                // Half-body vertical: anchor bottom edge flush to vertical frame bottom (x=956 or x=4)!
+                // Size 0 (Std): 840px tall (eyes dead-on upper 1/3 9-grid line x=320 / x=640!)
+                // Size 1 (XL ): 912px tall
+                // Size 2 (SM ): 732px tall
+                v_num = (g_state.size_idx == 1u) ? 76 : ((g_state.size_idx == 2u) ? 61 : 70);
+                int draw_v = (XT5_CANON_H * v_num) / 40;
+                x_head_960 = (g_state.rot_mode == 2u) ? (956 - draw_v) : (4 + draw_v);
+            } else {
+                // Full-body vertical: centered across 960px vertical frame!
+                // Size 0 (Std): 804px tall (x=78..882)
+                // Size 1 (XL ): 876px tall (x=42..918)
+                // Size 2 (SM ): 696px tall (x=132..828)
+                v_num = (g_state.size_idx == 1u) ? 73 : ((g_state.size_idx == 2u) ? 58 : 67);
+                int draw_v = (XT5_CANON_H * v_num) / 40;
+                int margin = (960 - draw_v) / 2;
+                x_head_960 = (g_state.rot_mode == 2u) ? margin : (960 - margin);
+            }
+
+            int rot_snum = v_num * scale_n;
+            int rot_sden = 40 * scale_d;
+            int x_head = (x_head_960 * scale_n) / scale_d;
 
             render_pose_stream_rotated(
                 fb, (int)w, (int)h, entry,
-                cx_rot, cy_rot,
+                x_head, cy_rot,
                 rot_snum, rot_sden,
                 g_state.rot_mode, g_state.mirror,
                 cr, cg, cb,
@@ -1292,23 +1486,28 @@ int xt5_pose_on_osd_submit(OsdReq *req) {
                 clip_x0, clip_y0, clip_x1, clip_y1
             );
 
-            int af_u  = g_state.mirror ? -(int)entry->af_dx : (int)entry->af_dx;
-            int af_dv = ((int)entry->af_y - 14) - 226;
+            int af_u = g_state.mirror ? -(int)entry->af_dx : (int)entry->af_dx;
             int af_x, af_y;
             if (g_state.rot_mode == 1u) {
-                af_x = cx_rot - (af_dv * rot_snum) / rot_sden;
-                af_y = cy_rot + (af_u  * rot_snum) / rot_sden;
+                af_x = x_head - ((int)entry->af_ry * rot_snum) / rot_sden;
+                af_y = cy_rot + (af_u * rot_snum) / rot_sden;
             } else {
-                af_x = cx_rot + (af_dv * rot_snum) / rot_sden;
-                af_y = cy_rot - (af_u  * rot_snum) / rot_sden;
+                af_x = x_head + ((int)entry->af_ry * rot_snum) / rot_sden;
+                af_y = cy_rot - (af_u * rot_snum) / rot_sden;
             }
             if (!s1_held) {
-                draw_eye_af_reticle(fb, (int)w, (int)h, af_x, af_y, cr, cg, cb, 155u);
+                draw_eye_af_reticle(fb, (int)w, (int)h, af_x, af_y, cr, cg, cb, 165u);
             }
         }
     }
 
-    render_bottom_coaching_bar(fb, (int)w, (int)h, entry, cr, cg, cb);
+    if (!g_state.gallery_open && !s1_held && g_state.coach_ticks > 0u) {
+        render_bottom_coaching_bar(fb, (int)w, (int)h, entry, cr, cg, cb);
+    }
+
+    if (hw_flip180) {
+        reverse_u32_buf_inplace(fb, total_px);
+    }
 
     // Drain CPU store buffer to DRAM beforelz_osd hardware DMA reads scratch_addr
     __asm__ volatile("dsb sy" ::: "memory");

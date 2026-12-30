@@ -15,13 +15,13 @@
     {
       "address": 13172736,
       "file": "xt5_pose_resident.bin",
-      "sha256": "b1652192c041a3e6337c40f48b583331ecfaa31cb95d5277756ca688a80faf03",
-      "replaces": "77c5e76221578d9f77944fcde629eca496bc7a0b725206689953e2a3242cda97"
+      "sha256": "7aa0f4b75ca08dc8220496f8e9ce3cf9adcbf0a55d067de86866db660d9233fa",
+      "replaces": "6dcb6deea71ea2ce138d0415382abe463e10be82f1c7f68f3f50470498ef3961"
     },
     {
       "address": 98566144,
       "file": "xt5_pose_blob.bin",
-      "sha256": "a66514add144d5214bc47824104840f00fca96ad532e31c409f4476f056b1de5"
+      "sha256": "66f44f7c093c87e1407d49b7dbd2a083ffe7725e112f216e840e55cd5e1b3894"
     }
   ]
 }

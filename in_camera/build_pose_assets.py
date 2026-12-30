@@ -19,6 +19,8 @@ ROOT = OUT_DIR.parent
 ZVP_DIR = ROOT / "assets" / "zvp-poses"
 
 XT5_POSE_BLOB_BASE = 0x05E00000
+XT5_CANON_H = 480
+XT5_POSE_BOTTOM_ANCHOR = 1
 
 # All 4 physical X-mount lenses owned by the user:
 # Primary counts in catalog.json: viltrox_75=674, sigma_17_40=378, sigma_18_50=181, viltrox_13=56 (total = 1,289!)
@@ -134,29 +136,102 @@ def decode_rle_to_upright(rle: bytes, portrait_src: bool) -> tuple[int, int, byt
     return uw, uh, rot
 
 
-def encode_pose_for_xt5(uw: int, uh: int, pix: bytearray) -> bytes:
-    """Scale upright pose into X-T5's 840x480 3:2 live-view viewport (height=452 px) with zero 1px line loss."""
-    target_h = 452
-    scale = target_h / float(uh)
-    target_w = int(round(uw * scale))
-    half_w = target_w // 2
-
-    grid = [bytearray(target_w) for _ in range(target_h)]
+def encode_pose_for_xt5(uw: int, uh: int, pix: bytearray, portrait_src: bool) -> tuple[bytes, bool, float, float, float]:
+    """
+    Tight-normalize upright pose into XT5_CANON_H (576 px) with 1:1 isotropic aspect ratio,
+    preserving bottom-edge anchoring for half-body/3/4-body poses (ymax >= 0.935 * uh) and
+    centering full-body poses cleanly across X-T5's full 960x640 3:2 9-grid frame.
+    Returns: (encoded_stream, bottom_anchored, src_cx, ref_y, scale)
+    """
+    ymin = uh
+    ymax = -1
+    xmin = uw
+    xmax = -1
+    empty_row = bytes(uw)
     for sy in range(uh):
-        ty = int(sy * scale)
-        if ty >= target_h:
-            ty = target_h - 1
         roff = sy * uw
-        grow = grid[ty]
-        for sx in range(uw):
+        row = pix[roff : roff + uw]
+        if row == empty_row or max(row) < 2:
+            continue
+        if sy < ymin:
+            ymin = sy
+        if sy > ymax:
+            ymax = sy
+        # Fast left/right scan only on non-empty rows
+        lx = 0
+        while lx < uw and row[lx] < 2:
+            lx += 1
+        rx = uw - 1
+        while rx >= lx and row[rx] < 2:
+            rx -= 1
+        if lx < xmin:
+            xmin = lx
+        if rx > xmax:
+            xmax = rx
+
+    if ymax < ymin:
+        ymin, ymax = 0, uh - 1
+        xmin, xmax = 0, uw - 1
+
+    bottom_anchored = (ymax >= int(uh * 0.935))
+    raw_span_h = ymax - ymin + 1
+    # Prevent abnormally inflating rare tiny/distant crouching figures (<68% source height)
+    eff_span_h = max(raw_span_h, int(round(uh * 0.68)))
+    raw_span_w = max(xmax - xmin + 1, 1)
+
+    # Cap width in canonical space so even outstretched arms fit vertical 640px & horizontal 960px cleanly
+    max_canon_w = 370.0 if portrait_src else 684.0
+    scale = min(XT5_CANON_H / float(eff_span_h), max_canon_w / float(raw_span_w))
+
+    # Blend figure ink center with canvas center so poses align with X-T5 9-grid centerline
+    ink_cx = 0.5 * (xmin + xmax)
+    canvas_cx = 0.5 * uw
+    src_cx = 0.30 * canvas_cx + 0.70 * ink_cx
+    # Ensure [xmin..xmax] stays safely within [-420..+420] around src_cx
+    if (xmin - src_cx) * scale < -420.0:
+        src_cx = xmin + 420.0 / scale
+    elif (xmax - src_cx) * scale > 420.0:
+        src_cx = xmax - 420.0 / scale
+
+    max_half_w = 432
+    target_w = max_half_w * 2
+    grid = [bytearray(target_w) for _ in range(XT5_CANON_H)]
+
+    if bottom_anchored:
+        # Pin bottommost ink row (ymax + 1) right to XT5_CANON_H -> zero mid-air gap!
+        ref_y = float(ymax + 1) - XT5_CANON_H / scale
+    else:
+        # Full-body pose: center active figure [ymin..ymax] vertically inside 0..XT5_CANON_H-1
+        scaled_h = raw_span_h * scale
+        top_pad = max(0.0, (XT5_CANON_H - scaled_h) * 0.5)
+        ref_y = float(ymin) - top_pad / scale
+
+    for sy in range(ymin, ymax + 1):
+        ty0 = int((sy - ref_y) * scale)
+        ty1 = int((sy + 1 - ref_y) * scale)
+        if ty1 <= ty0:
+            ty1 = ty0 + 1
+        if ty1 <= 0 or ty0 >= XT5_CANON_H:
+            continue
+        if ty0 < 0:
+            ty0 = 0
+        if ty1 > XT5_CANON_H:
+            ty1 = XT5_CANON_H
+        roff = sy * uw
+        for sx in range(xmin, xmax + 1):
             v = pix[roff + sx]
             if v >= 2:
-                tx = int(sx * scale)
-                if tx >= target_w:
-                    tx = target_w - 1
-                cur = grow[tx]
-                if cur == 0 or (v == 2 and cur == 3):
-                    grow[tx] = v
+                tx0 = int((sx - src_cx) * scale) + max_half_w
+                tx1 = int((sx + 1 - src_cx) * scale) + max_half_w
+                if tx1 <= tx0:
+                    tx1 = tx0 + 1
+                for ty in range(ty0, ty1):
+                    grow = grid[ty]
+                    for tx in range(tx0, tx1):
+                        if 0 <= tx < target_w:
+                            cur = grow[tx]
+                            if cur == 0 or (v == 2 and cur == 3):
+                                grow[tx] = v
 
     stream = bytearray()
     empty_skip = 0
@@ -168,7 +243,7 @@ def encode_pose_for_xt5(uw: int, uh: int, pix: bytearray) -> bytes:
             stream.append(0x80 | (step - 1))
             empty_skip -= step
 
-    for ty in range(target_h):
+    for ty in range(XT5_CANON_H):
         grow = grid[ty]
         spans: list[tuple[int, int, int]] = []
         x = 0
@@ -181,7 +256,7 @@ def encode_pose_for_xt5(uw: int, uh: int, pix: bytearray) -> bytes:
             while x < target_w and grow[x] == v and (x - start) < 32:
                 x += 1
             run_len = x - start
-            dx = start - half_w
+            dx = start - max_half_w
             if -512 <= dx <= 511:
                 layer = 0 if v == 2 else 1
                 spans.append((dx, run_len, layer))
@@ -197,7 +272,7 @@ def encode_pose_for_xt5(uw: int, uh: int, pix: bytearray) -> bytes:
             stream.extend(struct.pack("<H", word))
 
     stream.append(0x00)
-    return bytes(stream)
+    return bytes(stream), bottom_anchored, src_cx, ref_y, scale
 
 
 def render_chinese_sprites() -> list[tuple[str, int, int, bytes]]:
@@ -214,8 +289,12 @@ let items: [(String, String, CGFloat)] = [
     ("AUTO_TAG", "自动", 12.0),
     ("MANUAL_TAG", "手动", 12.0),
     ("MIRROR_TAG", "镜像", 12.0),
-    ("ROT90_TAG", "竖90", 11.5),
-    ("ROT270_TAG", "竖270", 11.5),
+    ("GRAV_VERT_TAG", "重力竖", 11.5),
+    ("ROT_CW_TAG", "锁竖右", 11.5),
+    ("ROT_CCW_TAG", "锁竖左", 11.5),
+    ("ROT_HORI_TAG", "锁横屏", 11.5),
+    ("SIZE_XL_TAG", "特大", 11.5),
+    ("SIZE_SM_TAG", "适中", 11.5),
     ("GALLERY_TAG", "2x3 姿势图库 (全1289张)", 13.5),
     ("GAL_HINT", "短按删除选姿 · AEL+删除切主题包 · 半按快门实拍", 12.0),
     ("SHOT_0", "半身特写", 13.0),
@@ -223,7 +302,7 @@ let items: [(String, String, CGFloat)] = [
     ("SHOT_2", "日常挂机", 13.0),
     ("SHOT_3", "超广全身", 13.0),
     ("DIST_TAG", "站位", 13.0),
-    ("LEGEND", "单击删除:切姿  双击删除:竖拍旋转  长按删除:图库  AEL+删除:切包", 11.5),
+    ("LEGEND", "重力自动竖拍 · 上键:缩放 · 双击删除:锁方向 · 长按删除:图库", 11.5),
     ("PACK_0", "清甜少女", 12.5),
     ("PACK_1", "飒爽御姐", 12.5),
     ("PACK_2", "古风灵动", 12.5),
@@ -326,7 +405,7 @@ def main() -> None:
         return bundle_cache[pack_id][idx]
 
     blob = bytearray()
-    encoded_cache: dict[tuple[str, int], tuple[int, int, bool]] = {}
+    encoded_cache: dict[tuple[str, int], tuple[int, int, bool, bool, float, float, float]] = {}
     bank_meta = []
     pose_records = []
 
@@ -340,37 +419,39 @@ def main() -> None:
         for it in candidates:
             key = (it["packId"], int(it["entryIdx"]))
             if key in encoded_cache:
-                offset, enc_len, psrc = encoded_cache[key]
+                offset, enc_len, psrc, b_anchor, src_cx, ref_y, p_scale = encoded_cache[key]
             else:
                 psrc, rle = get_entry(key[0], key[1])
                 uw, uh, pix = decode_rle_to_upright(rle, psrc)
-                encoded = encode_pose_for_xt5(uw, uh, pix)
+                encoded, b_anchor, src_cx, ref_y, p_scale = encode_pose_for_xt5(uw, uh, pix, psrc)
                 offset = len(blob)
                 enc_len = len(encoded)
                 assert enc_len <= 65535, f"Single pose {key} exceeds 64 KiB ({enc_len})"
                 blob.extend(encoded)
                 new_bytes += enc_len
-                encoded_cache[key] = (offset, enc_len, psrc)
+                encoded_cache[key] = (offset, enc_len, psrc, b_anchor, src_cx, ref_y, p_scale)
 
             af = it.get("af", [0.5, 0.25])
-            scale = 452.0 / (640.0 if psrc else 480.0)
-            draw_w = (480.0 if psrc else 640.0) * scale
-            af_dx = int(round((af[0] - 0.5) * draw_w))
-            af_y  = int(round(14 + af[1] * 452.0))
+            src_w = 480.0 if psrc else 640.0
+            src_h = 640.0 if psrc else 480.0
+            af_dx = int(round((af[0] * src_w - src_cx) * p_scale))
+            af_ry = int(round((af[1] * src_h - ref_y) * p_scale))
             focal_mm  = int(it.get("focalMm", 35))
             ap_str    = it.get("ap", "f/1.8").replace("f/", "F")[:5]
             dist_raw  = it.get("dist", "1.5-2.5m").split(" ")[0].replace("–", "-")[:9]
             shot_code = classify_shot(it.get("shot", ""), focal_mm)
             pack_code = pack_id_to_code(it["packId"])
+            flags     = XT5_POSE_BOTTOM_ANCHOR if b_anchor else 0
 
             pose_records.append({
                 "offset": offset,
                 "length": enc_len,
-                "af_dx": max(-300, min(300, af_dx)),
-                "af_y": max(24, min(456, af_y)),
+                "af_dx": max(-420, min(420, af_dx)),
+                "af_ry": max(16, min(XT5_CANON_H - 16, af_ry)),
                 "focal_mm": focal_mm,
                 "shot_code": shot_code,
                 "pack_code": pack_code,
+                "flags": flags,
                 "ap": ap_str,
                 "dist": dist_raw,
             })
@@ -398,6 +479,8 @@ def main() -> None:
         "#include <stdint.h>",
         "",
         f"#define XT5_POSE_BLOB_BASE 0x{XT5_POSE_BLOB_BASE:08x}UL",
+        f"#define XT5_CANON_H {XT5_CANON_H}",
+        f"#define XT5_POSE_BOTTOM_ANCHOR {XT5_POSE_BOTTOM_ANCHOR}u",
         f"#define XT5_NUM_BANKS {len(bank_meta)}",
         f"#define XT5_NUM_PACK_TAGS 12",
         f"#define XT5_TOTAL_POSES {len(pose_records)}",
@@ -407,10 +490,11 @@ def main() -> None:
         "    uint32_t offset;",
         "    uint16_t length;",
         "    int16_t  af_dx;",
-        "    uint16_t af_y;",
+        "    uint16_t af_ry;",
         "    uint8_t  focal_mm;",
         "    uint8_t  shot_code;",
         "    uint8_t  pack_code;",
+        "    uint8_t  flags;",
         "    char     ap[6];",
         "    char     dist[10];",
         "} Xt5PoseEntry;",
@@ -436,8 +520,8 @@ def main() -> None:
     lines.append("static const Xt5PoseEntry g_pose_entries[XT5_TOTAL_POSES] = {")
     for pr in pose_records:
         lines.append(
-            f'    {{ {pr["offset"]}u, {pr["length"]}u, {pr["af_dx"]}, {pr["af_y"]}u, '
-            f'{pr["focal_mm"]}u, {pr["shot_code"]}u, {pr["pack_code"]}u, "{pr["ap"]}", "{pr["dist"]}" }},'
+            f'    {{ {pr["offset"]}u, {pr["length"]}u, {pr["af_dx"]}, {pr["af_ry"]}u, '
+            f'{pr["focal_mm"]}u, {pr["shot_code"]}u, {pr["pack_code"]}u, {pr["flags"]}u, "{pr["ap"]}", "{pr["dist"]}" }},'
         )
     lines.append("};")
     lines.append("")

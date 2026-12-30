@@ -7,9 +7,10 @@ ffboot.bin
 marble_init.bin
 *.snap
 
-# Keep local ready-to-flash dist bundles & local simulator launcher untracked
+# Keep local ready-to-flash dist bundles, generated 13MB pose blob & local simulator launcher untracked
 /dist/
 /build/
+/in_camera/xt5_pose_blob.bin
 /launch_xt5_simulator.sh
 
 # OS, IDE & build temporaries
