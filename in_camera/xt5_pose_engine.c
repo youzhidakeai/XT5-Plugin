@@ -35,12 +35,13 @@
 #define XT5_SCRATCH_BUF_1       0x09d80000UL
 #define XT5_SCRATCH_MAX_BYTES   0x00280000UL
 
-// Verified X-T5 Key Scanner Rows
+// Verified X-T5 Key Scanner Rows (identical on v4.31 & v4.32)
 #define ROW_S1_MAIN             1u
 #define ROW_FN2                 3u
+#define ROW_AFON                4u   // Rear AF-ON thumb button (ADC 1)
 #define ROW_TRASH               6u   // Delete/Trash button: 100% idle in REC mode!
 #define ROW_FN1                 8u   // Top Fn1 button next to shutter
-#define ROW_AEL                 82u
+#define ROW_AEL                 82u  // Rear AEL thumb button (Power Controller Reg 52)
 #define ROW_DOWN                84u
 #define ROW_LEFT                85u
 #define ROW_RIGHT               86u
@@ -79,8 +80,11 @@ typedef struct {
     uint8_t  gallery_open;     // 0 = Live View Wireframe, 1 = 2x3 Pose Gallery Drawer
     uint8_t  ping_pong;
     uint8_t  has_seen_osd;
+    uint8_t  pending_dirty;    // Latched until xt5_pose_on_osd_submit actually renders a frame!
     uint8_t  nudge_ticks;
+    uint8_t  nudge_end_val;    // Restores AEL physical state (0 or 1) at end of 20ms wake pulse
     uint8_t  s1_active;
+    uint8_t  afon_grace_ticks; // Preserves AF-ON modifier across ADC 1 switchover when Delete is pressed
     char     dyn_label[16];    // Real-time formatted lens spec for any future 5th+ X-mount lens
     uint16_t pose_idx[XT5_NUM_BANKS];
     uint16_t prev_bank_pose;
@@ -88,16 +92,22 @@ typedef struct {
     uint16_t lens_flash_ticks;
     uint16_t coach_ticks;      // Auto-fades bottom coaching bar after ~2.8s for 100% unobstructed 9-grid view!
     uint16_t trash_hold_ticks;
-    uint16_t trash_gap_ticks;  // Counts ticks since last short tap on Delete for zero-conflict double-tap 90°/270° rotation!
-    uint16_t rot_chain_ticks;  // 0.5s continuation window so a 3rd quick tap goes straight 90° -> 270° -> 0°!
+    uint16_t trash_gap_ticks;  // Counts ticks since last short tap on Delete for zero-conflict double-tap rotation lock!
+    uint16_t rot_chain_ticks;  // 0.6s continuation window after double-tap
     uint16_t fn1_hold_ticks;
+    uint16_t right_hold_ticks;
+    uint16_t left_hold_ticks;
     uint8_t  trash_long_fired;
     uint8_t  trash_vlong_fired;
+    uint8_t  trash_pack_fired;
     uint8_t  fn1_long_fired;
+    uint8_t  right_long_fired;
+    uint8_t  left_long_fired;
     uint8_t  prev_trash;
     uint8_t  prev_fn1;
     uint8_t  prev_fn2;
     uint8_t  prev_ael;
+    uint8_t  prev_afon;
     uint8_t  prev_left;
     uint8_t  prev_right;
     uint8_t  prev_up;
@@ -435,8 +445,11 @@ static void init_state_if_needed(void) {
         g_state.gallery_open  = 0u;
         g_state.ping_pong     = 0u;
         g_state.has_seen_osd  = 0u;
+        g_state.pending_dirty = 0u;
         g_state.nudge_ticks   = 0u;
+        g_state.nudge_end_val = 0u;
         g_state.s1_active     = 0u;
+        g_state.afon_grace_ticks = 0u;
         g_state.coach_ticks   = 150u;
         g_state.dyn_label[0]  = '\0';
         for (int i = 0; i < XT5_NUM_BANKS; i++) {
@@ -586,6 +599,37 @@ static void step_next_pack(void) {
     }
 }
 
+static void step_prev_pack(void) {
+    uint8_t bank = g_state.active_bank;
+    uint16_t start = g_lens_banks[bank].start_idx;
+    uint16_t count = g_lens_banks[bank].count;
+    if (count == 0) return;
+    uint16_t cur = g_state.pose_idx[bank];
+    uint8_t cur_pack = g_pose_entries[start + cur].pack_code;
+    for (uint16_t step = 1u; step < count; step++) {
+        uint16_t cand = (uint16_t)((cur + count - step) % count);
+        uint8_t pcode = g_pose_entries[start + cand].pack_code;
+        if (pcode != cur_pack) {
+            // Rewind to the first entry of this previous theme pack (up to 48 entries in meizi3)
+            uint16_t best = cand;
+            for (uint16_t k = 1u; k < 48u && (step + k) < count; k++) {
+                uint16_t prev_c = (uint16_t)((cur + count - (step + k)) % count);
+                if (g_pose_entries[start + prev_c].pack_code == pcode) {
+                    best = prev_c;
+                } else {
+                    break;
+                }
+            }
+            g_state.pose_idx[bank] = best;
+            return;
+        }
+        if (pcode >= 10u && step >= 48u) {
+            g_state.pose_idx[bank] = cand;
+            return;
+        }
+    }
+}
+
 static uint8_t poll_controls_and_s1(void) {
     uint8_t dirty = 0u;
     uint8_t s1 = (uint8_t)(key_pressed(ROW_S1_MAIN) | key_pressed(ROW_S1_GRIP1) | key_pressed(ROW_S1_GRIP2));
@@ -593,10 +637,20 @@ static uint8_t poll_controls_and_s1(void) {
     uint8_t fn1   = key_pressed(ROW_FN1);
     uint8_t fn2   = key_pressed(ROW_FN2);
     uint8_t ael   = key_pressed(ROW_AEL);
+    uint8_t afon  = key_pressed(ROW_AFON);
     uint8_t left  = key_pressed(ROW_LEFT);
     uint8_t right = key_pressed(ROW_RIGHT);
     uint8_t up    = key_pressed(ROW_UP);
     uint8_t down  = key_pressed(ROW_DOWN);
+
+    // AF-ON shares ADC 1 with DELETE (0..788 overrides AF-ON's 2618..3066 when DELETE closes),
+    // so keep a short 120ms grace window when AF-ON was held right before DELETE went down!
+    if (afon && !trash) {
+        g_state.afon_grace_ticks = 12u;
+    } else if (!trash && g_state.afon_grace_ticks > 0u) {
+        g_state.afon_grace_ticks--;
+    }
+    uint8_t mod_held = (ael || afon || g_state.afon_grace_ticks > 0u) ? 1u : 0u;
 
     if (s1 != g_state.prev_s1) {
         g_state.s1_active = s1;
@@ -604,7 +658,7 @@ static uint8_t poll_controls_and_s1(void) {
         dirty = 1u;
     }
 
-    // Track elapsed ticks since last short Delete tap (for 1-finger double-tap / triple-tap vertical rotation)
+    // Track elapsed ticks since last short Delete tap (for 1-finger double-tap rotation lock)
     if (!trash && g_state.trash_gap_ticks > 0u && g_state.trash_gap_ticks < 1000u) {
         g_state.trash_gap_ticks++;
     }
@@ -615,18 +669,21 @@ static uint8_t poll_controls_and_s1(void) {
 
     // 1. Zero-conflict Delete/Trash button (100% idle in stock X-T5 REC mode — zero native popups!)
     if (trash && !g_state.prev_trash) {
-        uint8_t in_rot_chain  = (g_state.enabled && !g_state.gallery_open && g_state.rot_chain_ticks > 0u) ? 1u : 0u;
-        uint8_t is_double_tap = (g_state.enabled && !g_state.gallery_open &&
+        uint8_t in_rot_chain  = (g_state.enabled && !g_state.gallery_open && !mod_held && g_state.rot_chain_ticks > 0u) ? 1u : 0u;
+        uint8_t is_double_tap = (g_state.enabled && !g_state.gallery_open && !mod_held &&
                                  g_state.trash_gap_ticks > 0u && g_state.trash_gap_ticks <= 22u) ? 1u : 0u;
-        g_state.trash_hold_ticks = 1u;
-        g_state.trash_long_fired = 0u;
+        g_state.trash_hold_ticks  = 1u;
+        g_state.trash_long_fired  = 0u;
         g_state.trash_vlong_fired = 0u;
-        if (ael) {
-            // AEL + Delete -> Jump directly to the NEXT official theme pack (or +48 inside meizi3)!
+        g_state.trash_pack_fired  = 0u;
+        if (mod_held) {
+            // AEL + Delete (or AF-ON + Delete) -> Jump directly to the NEXT official theme pack!
             step_next_pack();
             g_state.enabled = 1u;
-            g_state.coach_ticks = 150u;
+            g_state.coach_ticks = 160u;
+            g_state.lens_flash_ticks = 12u;
             g_state.trash_long_fired = 1u;
+            g_state.trash_pack_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             g_state.rot_chain_ticks = 0u;
         } else if (!g_state.enabled) {
@@ -657,24 +714,29 @@ static uint8_t poll_controls_and_s1(void) {
         dirty = 1u;
     } else if (trash && g_state.prev_trash) {
         if (g_state.trash_hold_ticks < 1000u) g_state.trash_hold_ticks++;
-        if (ael && !g_state.prev_ael) {
-            // Hold Delete + tap AEL -> Zero-conflict Rotation Lock / Gravity Auto cycle!
+        if (ael && !g_state.prev_ael && !g_state.trash_pack_fired) {
+            // Simultaneous / reverse-order Delete + AEL -> rollback +1 and jump to NEXT theme pack!
             if (!g_state.trash_long_fired) {
                 g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
                 g_state.trash_long_fired = 1u;
             }
+            step_next_pack();
+            g_state.enabled = 1u;
+            g_state.coach_ticks = 160u;
+            g_state.lens_flash_ticks = 12u;
+            g_state.trash_pack_fired = 1u;
             g_state.trash_gap_ticks = 0u;
-            cycle_manual_or_auto_rotation();
+            g_state.rot_chain_ticks = 0u;
             dirty = 1u;
-        } else if (g_state.trash_hold_ticks == 18u && !g_state.trash_long_fired) {
-            // Hold Delete ~0.36s: rollback the +1 step and toggle 2x3 Pose Gallery Drawer!
+        } else if (g_state.trash_hold_ticks == 15u && !g_state.trash_long_fired) {
+            // Hold Delete ~0.35s: rollback the +1 step and toggle 2x3 Pose Gallery Drawer!
             g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
             g_state.gallery_open ^= 1u;
             if (!g_state.gallery_open) g_state.coach_ticks = 140u;
             g_state.trash_long_fired = 1u;
             g_state.trash_gap_ticks = 0u;
             dirty = 1u;
-        } else if (g_state.trash_hold_ticks == 48u && !g_state.trash_vlong_fired) {
+        } else if (g_state.trash_hold_ticks == 48u && !g_state.trash_vlong_fired && !g_state.trash_pack_fired) {
             // Hold Delete ~1.0s: hide overlay completely
             g_state.gallery_open = 0u;
             g_state.enabled = 0u;
@@ -715,17 +777,60 @@ static uint8_t poll_controls_and_s1(void) {
     // 3. Direction keys (Note: Fn2 left untouched so stock X-T5 DRIVE menu never conflicts!)
     (void)fn2;
     if (right && !g_state.prev_right && g_state.enabled) {
-        step_pose(+1);
+        g_state.right_hold_ticks = 1u;
+        g_state.right_long_fired = 0u;
+        if (mod_held) {
+            step_next_pack();
+            g_state.right_long_fired = 1u;
+        } else {
+            g_state.prev_bank_pose = g_state.pose_idx[g_state.active_bank];
+            step_pose(+1);
+        }
         g_state.coach_ticks = 140u;
         dirty = 1u;
+    } else if (right && g_state.prev_right && g_state.enabled) {
+        if (g_state.right_hold_ticks < 1000u) g_state.right_hold_ticks++;
+        if (g_state.right_hold_ticks == 12u && !g_state.right_long_fired) {
+            // Hold Right ~0.32s: 1-handed Next Theme Pack jump!
+            g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
+            step_next_pack();
+            g_state.coach_ticks = 160u;
+            g_state.lens_flash_ticks = 12u;
+            g_state.right_long_fired = 1u;
+            dirty = 1u;
+        }
     }
+
     if (left && !g_state.prev_left && g_state.enabled) {
-        step_pose(-1);
+        g_state.left_hold_ticks = 1u;
+        g_state.left_long_fired = 0u;
+        if (mod_held) {
+            step_prev_pack();
+            g_state.left_long_fired = 1u;
+        } else {
+            g_state.prev_bank_pose = g_state.pose_idx[g_state.active_bank];
+            step_pose(-1);
+        }
         g_state.coach_ticks = 140u;
         dirty = 1u;
+    } else if (left && g_state.prev_left && g_state.enabled) {
+        if (g_state.left_hold_ticks < 1000u) g_state.left_hold_ticks++;
+        if (g_state.left_hold_ticks == 12u && !g_state.left_long_fired) {
+            // Hold Left ~0.32s: 1-handed Previous Theme Pack jump!
+            g_state.pose_idx[g_state.active_bank] = g_state.prev_bank_pose;
+            step_prev_pack();
+            g_state.coach_ticks = 160u;
+            g_state.lens_flash_ticks = 12u;
+            g_state.left_long_fired = 1u;
+            dirty = 1u;
+        }
     }
+
     if (up && !g_state.prev_up && g_state.enabled) {
-        if (ael) {
+        if (g_state.gallery_open) {
+            // Inside 2x3 Gallery: Up jumps directly to Previous Theme Pack!
+            step_prev_pack();
+        } else if (mod_held) {
             // AEL + Up: cycle wireframe color & 9-grid rule-of-thirds horizontal anchor!
             g_state.color_idx = (uint8_t)((g_state.color_idx + 1u) & 3u);
             if (g_state.color_idx == 0u) {
@@ -735,11 +840,14 @@ static uint8_t poll_controls_and_s1(void) {
             // Up key: 1-tap Pose Scale Preset cycle (Standard Full 9-Grid -> Close-Up XL 114% -> Compact 86%)!
             g_state.size_idx = (uint8_t)((g_state.size_idx + 1u) % 3u);
         }
-        g_state.coach_ticks = 120u;
+        g_state.coach_ticks = 140u;
         dirty = 1u;
     }
     if (down && !g_state.prev_down) {
-        if (ael) {
+        if (g_state.gallery_open) {
+            // Inside 2x3 Gallery: Down jumps directly to Next Theme Pack!
+            step_next_pack();
+        } else if (mod_held) {
             g_state.gallery_open ^= 1u;
             g_state.enabled = 1u;
         } else {
@@ -755,6 +863,7 @@ static uint8_t poll_controls_and_s1(void) {
     g_state.prev_fn1   = fn1;
     g_state.prev_fn2   = fn2;
     g_state.prev_ael   = ael;
+    g_state.prev_afon  = afon;
     g_state.prev_left  = left;
     g_state.prev_right = right;
     g_state.prev_up    = up;
@@ -1272,8 +1381,10 @@ void xt5_pose_on_key_tick(void) {
 
     if (g_state.nudge_ticks > 0u) {
         g_state.nudge_ticks--;
-        if (g_state.nudge_ticks == 0u && !key_pressed(ROW_AEL)) {
-            ((key_enqueue_fn_t)XT5_KEY_ENQUEUE_BOTH)(19u, 0u);
+        if (g_state.nudge_ticks == 2u) {
+            // Complete 20ms wake pulse by restoring AEL to its true live state (0 or 1)!
+            uint8_t live_ael = key_pressed(ROW_AEL);
+            ((key_enqueue_fn_t)XT5_KEY_ENQUEUE_BOTH)(19u, live_ael);
         }
     }
 
@@ -1282,6 +1393,7 @@ void xt5_pose_on_key_tick(void) {
     uint32_t menu_active  = *(volatile const uint32_t *)XT5_MENU_ACTIVE_ADDR;
 
     if (ui_mode != 3u || pending_mode != 0u || menu_active != 0u) {
+        g_state.pending_dirty = 0u;
         return;
     }
 
@@ -1298,11 +1410,18 @@ void xt5_pose_on_key_tick(void) {
             dirty = 1u;
         }
     }
+    if (dirty) {
+        g_state.pending_dirty = 1u;
+    }
 
-    if (dirty && g_state.has_seen_osd && !key_pressed(ROW_AEL) && g_state.nudge_ticks == 0u) {
-        // Non-blocking 20ms AE-L pulse wakes Fujifilm's own UI render loop with zero popup!
-        ((key_enqueue_fn_t)XT5_KEY_ENQUEUE_BOTH)(19u, 1u);
-        g_state.nudge_ticks = 2u;
+    if (g_state.pending_dirty && g_state.has_seen_osd && g_state.nudge_ticks == 0u) {
+        // Non-blocking 20ms AE-L state-toggle pulse wakes Fujifilm's UI render loop BOTH when AEL is
+        // released (1 -> 0) AND while AEL is held down during AEL+DELETE pack jumping (0 -> 1)!
+        uint8_t live_ael = key_pressed(ROW_AEL);
+        uint8_t pulse_val = live_ael ? 0u : 1u;
+        g_state.nudge_end_val = live_ael;
+        ((key_enqueue_fn_t)XT5_KEY_ENQUEUE_BOTH)(19u, pulse_val);
+        g_state.nudge_ticks = 4u;
     }
 }
 
@@ -1343,6 +1462,7 @@ int xt5_pose_on_osd_submit(OsdReq *req) {
     }
 
     g_state.has_seen_osd = 1u;
+    g_state.pending_dirty = 0u;
     poll_mounted_lens();
     poll_gravity_orientation();
     uint8_t s1_held = g_state.s1_active;

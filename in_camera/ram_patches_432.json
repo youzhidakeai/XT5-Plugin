@@ -15,8 +15,8 @@
     {
       "address": 13172736,
       "file": "xt5_pose_resident.bin",
-      "sha256": "7aa0f4b75ca08dc8220496f8e9ce3cf9adcbf0a55d067de86866db660d9233fa",
-      "replaces": "6dcb6deea71ea2ce138d0415382abe463e10be82f1c7f68f3f50470498ef3961"
+      "sha256": "45478a0441d42f8c8d0d09e09e1729e1c32e073b7a8a30dec78d9b089c975811",
+      "replaces": "0ac3f1aa2268ae3211a170959771faf2055169d7cc917c5fa6958b7e9cb0ebfa"
     },
     {
       "address": 98566144,
